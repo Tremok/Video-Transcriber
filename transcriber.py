@@ -1,6 +1,7 @@
 import sys
 import os
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 import numpy as np
 import soundfile as sf
@@ -10,11 +11,14 @@ import whisper
 import whisper.audio as _whisper_audio
 import ollama
 
+FFMPEG_EXE = imageio_ffmpeg.get_ffmpeg_exe()
+WHISPER_MODEL = "medium"
+OLLAMA_MODEL = "llama3.1"
+
 # Whisper llama "ffmpeg" por nombre; lo reemplazamos con la ruta completa de imageio_ffmpeg
 def _patched_load_audio(file, sr: int = 16000):
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     cmd = [
-        ffmpeg_exe, "-nostdin", "-threads", "0", "-i", file,
+        FFMPEG_EXE, "-nostdin", "-threads", "0", "-i", file,
         "-f", "s16le", "-ac", "1", "-acodec", "pcm_s16le", "-ar", str(sr), "-",
     ]
     out = subprocess.run(cmd, capture_output=True, check=True).stdout
@@ -24,9 +28,8 @@ _whisper_audio.load_audio = _patched_load_audio
 
 def extract_audio(video_path: str, audio_path: str):
     print(f"[1/4] Extrayendo audio de: {video_path}")
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     subprocess.run(
-        [ffmpeg_exe, "-y", "-i", video_path, "-ac", "1", "-ar", "16000", audio_path],
+        [FFMPEG_EXE, "-y", "-i", video_path, "-ac", "1", "-ar", "16000", audio_path],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL
@@ -35,7 +38,6 @@ def extract_audio(video_path: str, audio_path: str):
 
 def enhance_audio(audio_path: str) -> str:
     print("[2/4] Mejorando calidad del audio...")
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     enhanced_path = audio_path.replace("_temp_audio.wav", "_temp_audio_enhanced.wav")
     nr_path = audio_path.replace("_temp_audio.wav", "_temp_audio_nr.wav")
 
@@ -50,7 +52,7 @@ def enhance_audio(audio_path: str) -> str:
         print("      - Filtro pasa-altos + normalizacion de volumen...")
         subprocess.run(
             [
-                ffmpeg_exe, "-y", "-i", nr_path,
+                FFMPEG_EXE, "-y", "-i", nr_path,
                 "-af", "highpass=f=80,loudnorm",
                 "-ar", "16000", "-ac", "1",
                 enhanced_path,
@@ -60,8 +62,10 @@ def enhance_audio(audio_path: str) -> str:
             stderr=subprocess.DEVNULL
         )
     finally:
-        if os.path.exists(nr_path):
+        try:
             os.remove(nr_path)
+        except FileNotFoundError:
+            pass
 
     print("      Audio mejorado correctamente.")
     return enhanced_path
@@ -73,8 +77,8 @@ def transcribe(audio_path: str, output_path: str) -> str:
             print("      Ejecución abortada por el usuario.")
             sys.exit(0)
 
-    print("[3/4] Transcribiendo con Whisper (usando GPU)...")
-    model = whisper.load_model("medium")
+    print(f"[3/4] Transcribiendo con Whisper (usando GPU)...")
+    model = whisper.load_model(WHISPER_MODEL)
     result = model.transcribe(audio_path, language="es", fp16=True, verbose=True)
     text = cast(str, result["text"])
     del model, result  # liberar memoria GPU
@@ -85,8 +89,12 @@ def transcribe(audio_path: str, output_path: str) -> str:
     print(f"      Transcripción guardada en: {output_path}")
     return output_path
 
+def _call_ollama(prompt: str) -> str:
+    response = ollama.chat(model=OLLAMA_MODEL, messages=[{"role": "user", "content": prompt}])
+    return response["message"]["content"]
+
 def analyze_with_ollama(transcription_path: str) -> dict:
-    print("[4/4] Analizando con Ollama (llama3.1)...")
+    print(f"[4/4] Analizando con Ollama ({OLLAMA_MODEL})...")
 
     with open(transcription_path, "r", encoding="utf-8") as f:
         transcription = f.read()
@@ -109,19 +117,14 @@ TEXTO:
 
 INSIGHTS Y PUNTOS CLAVE:"""
 
-    summary = ollama.chat(model="llama3.1", messages=[
-        {"role": "user", "content": prompt_summary}
-    ])
-
-    insights = ollama.chat(model="llama3.1", messages=[
-        {"role": "user", "content": prompt_insights}
-    ])
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        future_summary = executor.submit(_call_ollama, prompt_summary)
+        future_insights = executor.submit(_call_ollama, prompt_insights)
+        summary = future_summary.result()
+        insights = future_insights.result()
 
     print("      Análisis completado.")
-    return {
-        "summary": summary["message"]["content"],
-        "insights": insights["message"]["content"]
-    }
+    return {"summary": summary, "insights": insights}
 
 def save_results(video_path: str, analysis: dict):
     base = os.path.splitext(video_path)[0]
@@ -150,8 +153,9 @@ def main():
         print(f"Error: No se encontró el archivo: {video_path}")
         sys.exit(1)
 
-    audio_path = os.path.splitext(video_path)[0] + "_temp_audio.wav"
-    enhanced_path = os.path.splitext(video_path)[0] + "_temp_audio_enhanced.wav"
+    base = os.path.splitext(video_path)[0]
+    audio_path = base + "_temp_audio.wav"
+    enhanced_path = base + "_temp_audio_enhanced.wav"
 
     if os.path.exists(enhanced_path):
         print(f"[1/4] Audio mejorado encontrado, reutilizando: {enhanced_path}")
@@ -163,14 +167,15 @@ def main():
             extract_audio(video_path, audio_path)
         transcribe_path = enhance_audio(audio_path)
 
-    transcription_path = os.path.splitext(video_path)[0] + "_transcripcion.txt"
-    transcription_path = transcribe(transcribe_path, transcription_path)
+    transcription_path = transcribe(transcribe_path, base + "_transcription.txt")
     analysis = analyze_with_ollama(transcription_path)
     save_results(video_path, analysis)
 
     for f in [audio_path, enhanced_path]:
-        if os.path.exists(f):
+        try:
             os.remove(f)
+        except FileNotFoundError:
+            pass
     print("[OK] Archivos temporales eliminados.")
 
 if __name__ == "__main__":

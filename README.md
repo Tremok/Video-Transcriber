@@ -6,7 +6,7 @@ Command-line tool that processes local videos and automatically generates transc
 
 ## What does it generate for each video?
 
-- **Full transcription** of the audio in Spanish → `_transcripcion.txt`
+- **Full transcription** of the audio in Spanish → `_transcription.txt`
 - **Summary** of the main ideas (maximum 5 sentences) → `_resumen.txt`
 - **Insights and key points** numbered (maximum 10 points) → `_insights.txt`
 
@@ -21,7 +21,7 @@ The program runs a 4-stage pipeline in sequence:
 1. **Audio extraction** — ffmpeg converts the video to mono 16kHz WAV
 2. **Audio enhancement** — noisereduce removes noise + volume normalization
 3. **Transcription** — Whisper Medium processes the audio using the GPU (CUDA) and saves the result to disk
-4. **Analysis** — Ollama (llama3.1) reads the transcription and generates the summary and insights
+4. **Analysis** — Ollama (llama3.1) reads the transcription and generates the summary and insights in parallel
 
 Results are saved in three separate `.txt` files in the same folder as the original video.
 
@@ -113,7 +113,7 @@ py -3.11 transcriber.py "D:\path\to\your_video.mp4"
 **Output files:** automatically generated in the same folder as the video:
 
 ```text
-D:\Videos\lecture.mp4  →  D:\Videos\lecture_transcripcion.txt
+D:\Videos\lecture.mp4  →  D:\Videos\lecture_transcription.txt
                            D:\Videos\lecture_resumen.txt
                            D:\Videos\lecture_insights.txt
 ```
@@ -151,10 +151,11 @@ Open the `.txt` with an editor that supports UTF-8 such as VS Code or Notepad++.
 | Function | Description |
 | --- | --- |
 | `_patched_load_audio()` | Replaces Whisper's internal function to use the ffmpeg from imageio |
+| `_call_ollama()` | Sends a prompt to the configured Ollama model and returns the response text |
 | `extract_audio()` | Extracts audio from the video and saves it as a temporary WAV file |
 | `enhance_audio()` | Applies noise reduction and volume normalization |
-| `transcribe()` | Loads Whisper Medium, transcribes the audio with GPU and saves `_transcripcion.txt` |
-| `analyze_with_ollama()` | Reads the transcription from disk and calls llama3.1 to generate summary and insights |
+| `transcribe()` | Loads Whisper, transcribes the audio with GPU and saves `_transcription.txt` |
+| `analyze_with_ollama()` | Reads the transcription from disk and calls the Ollama model in parallel to generate summary and insights |
 | `save_results()` | Writes `_resumen.txt` and `_insights.txt` |
 | `main()` | Entry point: validates arguments, coordinates the pipeline, cleans up temp files |
 
@@ -162,14 +163,20 @@ Open the `.txt` with an editor that supports UTF-8 such as VS Code or Notepad++.
 
 ## Customization
 
-All configurable values are near the top of their respective functions in [transcriber.py](transcriber.py).
+All configurable values are defined as constants near the top of [transcriber.py](transcriber.py):
+
+```python
+FFMPEG_EXE   = imageio_ffmpeg.get_ffmpeg_exe()
+WHISPER_MODEL = "medium"
+OLLAMA_MODEL  = "llama3.1"
+```
 
 ### Change the Whisper model
 
-In the `transcribe()` function, line 77:
+Set `WHISPER_MODEL` at the top of the file:
 
 ```python
-model = whisper.load_model("medium")  # change to: tiny, base, small, large
+WHISPER_MODEL = "medium"  # change to: tiny, base, small, large
 ```
 
 | Model | Size | Speed | Accuracy |
@@ -182,7 +189,7 @@ model = whisper.load_model("medium")  # change to: tiny, base, small, large
 
 ### Change the transcription language
 
-In the `transcribe()` function, line 78:
+In the `transcribe()` function:
 
 ```python
 result = model.transcribe(audio_path, language="es", ...)
@@ -201,11 +208,10 @@ Replace `"es"` with any supported language code:
 
 ### Change the Ollama model
 
-In the `analyze_with_ollama()` function, lines 112 and 116:
+Set `OLLAMA_MODEL` at the top of the file:
 
 ```python
-summary = ollama.chat(model="llama3.1", ...)
-insights = ollama.chat(model="llama3.1", ...)
+OLLAMA_MODEL = "llama3.1"
 ```
 
 Replace `"llama3.1"` with any model you have pulled locally. Some alternatives:
@@ -220,9 +226,9 @@ ollama pull llama3.1:70b  # ~40 GB, highest quality (requires high-end GPU)
 
 ## Additional Notes
 
-- For greater accuracy you can change `"medium"` to `"large"` in the `transcribe()` function, though it will be slower.
-- For other languages change the `language` parameter in `model.transcribe()`.
+- For greater accuracy you can change `WHISPER_MODEL` to `"large"` at the top of the file, though it will be slower.
+- For other languages change the `language` parameter in `model.transcribe()` inside the `transcribe()` function.
 - Temporary audio files are automatically deleted when finished.
-- The `_transcripcion.txt` file is **not** deleted when finished — it is one of the three permanent output files.
+- The `_transcription.txt` file is **not** deleted when finished — it is one of the three permanent output files.
 - If the process is interrupted midway, temporary audio files remain in the video folder and are reused on the next run to save time.
 - If `_transcripcion.txt` already exists when starting, the script will ask if you want to overwrite it. Answering `n` cancels execution.

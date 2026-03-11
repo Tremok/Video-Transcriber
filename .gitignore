@@ -1,0 +1,21 @@
+# Claude Code — exclude personal/machine-specific config, keep CLAUDE.md
+.claude/settings.json
+.claude/settings.local.json
+!.claude/CLAUDE.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+
+# Temp audio files (generated during processing, reused on resume)
+*_temp_audio.wav
+*_temp_audio_enhanced.wav
+*_temp_audio_nr.wav
+
+# Generated output files (keep out of repo — they belong next to the video)
+*_transcription.txt
+*_resumen.txt
+*_insights.txt
