@@ -32,9 +32,9 @@ Single-file pipeline in `transcriber.py` with 4 sequential stages:
 All are top-level constants at the top of `transcriber.py`:
 
 * **Whisper model** (`WHISPER_MODEL`): `"medium"` — change to `tiny/base/small/large`
+* **Whisper language** (`WHISPER_LANGUAGE`): `None` (auto-detect) — set to `"es"`, `"en"`, etc. to force a specific language
 * **Ollama model** (`OLLAMA_MODEL`): `"llama3.1"` — replace with any locally-pulled model
-* **Hugging Face token** (`HF_TOKEN`): required to download the pyannote diarization model (one-time, free) — get one at https://huggingface.co/settings/tokens and accept model terms at https://huggingface.co/pyannote/speaker-diarization-3.1
-* **Transcription language** (`transcribe()`, `language="es"`): change to any Whisper language code or `None` for auto-detect
+* **Hugging Face token**: stored in `.hf_token` file (prompted once on first run, gitignored) — get one at https://huggingface.co/settings/tokens and accept model terms at https://huggingface.co/pyannote/speaker-diarization-3.1
 
 ## Dependencies
 

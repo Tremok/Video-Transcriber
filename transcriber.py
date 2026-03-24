@@ -1,11 +1,6 @@
 import sys
 import os
 import subprocess
-
-# Evitar UnicodeEncodeError en terminales Windows con emojis en nombres de archivo
-if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
-    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import soundfile as sf
@@ -15,28 +10,36 @@ import whisper
 import whisper.audio as _whisper_audio
 import ollama
 
-FFMPEG_EXE    = imageio_ffmpeg.get_ffmpeg_exe()
-WHISPER_MODEL = "medium"
-OLLAMA_MODEL  = "llama3.1"
+# Avoid UnicodeEncodeError on Windows terminals with emoji filenames
+if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+
+FFMPEG_EXE       = imageio_ffmpeg.get_ffmpeg_exe()
+WHISPER_MODEL    = "medium"
+WHISPER_LANGUAGE = None   # None = auto-detect, or set to "es", "en", "fr", etc.
+OLLAMA_MODEL     = "llama3.1"
 
 _HF_TOKEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".hf_token")
 
 def _load_hf_token() -> str:
     if os.path.exists(_HF_TOKEN_FILE):
-        return open(_HF_TOKEN_FILE, encoding="utf-8").read().strip()
-    print("Para identificar voces se necesita un token de Hugging Face (gratis).")
-    print("Obtén el tuyo en: https://huggingface.co/settings/tokens")
-    token = input("Pega tu token aquí: ").strip()
+        with open(_HF_TOKEN_FILE, encoding="utf-8") as fh:
+            return fh.read().strip()
+    print("Speaker identification requires a Hugging Face token (free).")
+    print("Get yours at: https://huggingface.co/settings/tokens")
+    token = input("Paste your token here: ").strip()
     if not token:
-        print("Error: token vacío.")
+        print("Error: empty token.")
         sys.exit(1)
-    open(_HF_TOKEN_FILE, "w", encoding="utf-8").write(token)
-    print(f"      Token guardado en {_HF_TOKEN_FILE} — no se volverá a pedir.")
+    with open(_HF_TOKEN_FILE, "w", encoding="utf-8") as fh:
+        fh.write(token)
+    print(f"      Token saved to {_HF_TOKEN_FILE} — will not be asked again.")
     return token
 
 HF_TOKEN = _load_hf_token()
 
-# Whisper llama "ffmpeg" por nombre; lo reemplazamos con la ruta completa de imageio_ffmpeg
+# Whisper calls "ffmpeg" by name; replace with the full path from imageio_ffmpeg
 def _patched_load_audio(file, sr: int = 16000):
     cmd = [
         FFMPEG_EXE, "-nostdin", "-threads", "0", "-i", file,
@@ -47,30 +50,51 @@ def _patched_load_audio(file, sr: int = 16000):
 
 _whisper_audio.load_audio = _patched_load_audio
 
-def extract_audio(video_path: str, audio_path: str):
-    print(f"[1/4] Extrayendo audio de: {video_path}")
-    subprocess.run(
-        [FFMPEG_EXE, "-y", "-i", video_path, "-ac", "1", "-ar", "16000", audio_path],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
+def _probe_video(video_path: str):
+    """Verify the video is readable and has an audio stream before starting the pipeline."""
+    result = subprocess.run(
+        [FFMPEG_EXE, "-hide_banner", "-i", video_path],
+        capture_output=True
     )
-    print("      Audio extraído correctamente.")
+    info = result.stderr.decode("utf-8", errors="replace")
+
+    if "Invalid data" in info or "moov atom not found" in info:
+        raise ValueError("Video file is corrupted or invalid.")
+    if "Duration" not in info and "Stream" not in info:
+        raise ValueError("Could not read video file — it may be damaged or an unsupported format.")
+    if "Audio:" not in info:
+        raise ValueError("Video has no audio track — nothing to transcribe.")
+
+def extract_audio(video_path: str, audio_path: str):
+    print(f"[1/4] Extracting audio from: {video_path}")
+    try:
+        subprocess.run(
+            [FFMPEG_EXE, "-y", "-i", video_path, "-ac", "1", "-ar", "16000", audio_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL
+        )
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(
+            f"ffmpeg failed to extract audio (code {e.returncode}). "
+            "Check that the file is not corrupted and that the filename has no special characters."
+        ) from e
+    print("      Audio extracted successfully.")
 
 def enhance_audio(audio_path: str) -> str:
-    print("[2/4] Mejorando calidad del audio...")
+    print("[2/4] Enhancing audio quality...")
     enhanced_path = audio_path.replace("_temp_audio.wav", "_temp_audio_enhanced.wav")
     nr_path = audio_path.replace("_temp_audio.wav", "_temp_audio_nr.wav")
 
     try:
-        # Paso A: reduccion espectral de ruido y eco
-        print("      - Reduccion espectral de ruido (noisereduce)...")
+        # Step A: spectral noise reduction
+        print("      - Spectral noise reduction (noisereduce)...")
         data, rate = sf.read(audio_path)
         reduced = nr.reduce_noise(y=data, sr=rate, stationary=True, prop_decrease=0.5)
         sf.write(nr_path, reduced, rate)
 
-        # Paso B: filtros ffmpeg — corte de graves + normalizacion
-        print("      - Filtro pasa-altos + normalizacion de volumen...")
+        # Step B: ffmpeg filters — high-pass cut + normalization
+        print("      - High-pass filter + volume normalization...")
         subprocess.run(
             [
                 FFMPEG_EXE, "-y", "-i", nr_path,
@@ -88,7 +112,7 @@ def enhance_audio(audio_path: str) -> str:
         except FileNotFoundError:
             pass
 
-    print("      Audio mejorado correctamente.")
+    print("      Audio enhanced successfully.")
     return enhanced_path
 
 def diarize_audio(audio_path: str) -> list:
@@ -96,7 +120,7 @@ def diarize_audio(audio_path: str) -> list:
     from pyannote.audio import Pipeline
     from huggingface_hub import login
 
-    print("[3/4] Identificando voces (pyannote)...")
+    print("[3/4] Identifying speakers (pyannote)...")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     login(token=HF_TOKEN, add_to_git_credential=False)
@@ -111,7 +135,9 @@ def diarize_audio(audio_path: str) -> list:
     ]
 
     speaker_count = len({s["speaker"] for s in segments})
-    print(f"      {speaker_count} voz/voces detectadas.")
+    if speaker_count == 0:
+        raise ValueError("No voices detected in audio — the video may contain only music, sound effects, or silence.")
+    print(f"      {speaker_count} speaker(s) detected.")
     return segments
 
 def _assign_speakers(whisper_segments: list, diarization: list) -> list:
@@ -165,27 +191,46 @@ def _format_transcript(labeled_segments: list) -> str:
     return "\n".join(blocks)
 
 def transcribe(audio_path: str, output_path: str, diarization: list) -> str:
-    print("      Transcribiendo con Whisper (usando GPU)...")
-    model = whisper.load_model(WHISPER_MODEL)
-    result = model.transcribe(audio_path, language="es", fp16=True, verbose=False)
-    segments = result["segments"]
-    del model, result  # liberar memoria GPU
+    print("      Transcribing with Whisper (GPU)...")
+    segments: list = []
+    try:
+        model = whisper.load_model(WHISPER_MODEL)
+        result = model.transcribe(audio_path, language=WHISPER_LANGUAGE, fp16=True, verbose=False)
+        segments = result["segments"]
+        del model, result  # free GPU memory
+    except RuntimeError as e:
+        if "out of memory" in str(e).lower():
+            raise RuntimeError(
+                f"Not enough GPU memory for model '{WHISPER_MODEL}'. "
+                "Try changing WHISPER_MODEL to 'small' or 'base' in the script."
+            ) from e
+        raise
 
     labeled = _assign_speakers(segments, diarization)
     text = _format_transcript(labeled)
 
+    if not text.strip():
+        raise ValueError("Whisper produced no text — audio may be only music or noise with no recognizable speech.")
+
     with open(output_path, "w", encoding="utf-8") as f:
         f.write(text + "\n")
 
-    print(f"      Transcripción guardada en: {output_path}")
+    print(f"      Transcript saved to: {output_path}")
     return output_path
 
 def _call_ollama(prompt: str) -> str:
-    response = ollama.chat(model=OLLAMA_MODEL, messages=[{"role": "user", "content": prompt}])
-    return response["message"]["content"]
+    try:
+        response = ollama.chat(model=OLLAMA_MODEL, messages=[{"role": "user", "content": prompt}])
+        return response["message"]["content"]
+    except Exception as e:  # ollama library does not expose a specific exception type
+        raise RuntimeError(
+            f"Could not connect to Ollama. Is the service running? "
+            f"Make sure the model is installed: ollama pull {OLLAMA_MODEL}\n"
+            f"Detail: {e}"
+        ) from e
 
 def analyze_with_ollama(transcription_path: str) -> dict:
-    print(f"[4/4] Analizando con Ollama ({OLLAMA_MODEL})...")
+    print(f"[4/4] Analyzing with Ollama ({OLLAMA_MODEL})...")
 
     with open(transcription_path, "r", encoding="utf-8") as f:
         transcription = f.read()
@@ -214,7 +259,7 @@ INSIGHTS Y PUNTOS CLAVE:"""
         summary = future_summary.result()
         insights = future_insights.result()
 
-    print("      Análisis completado.")
+    print("      Analysis complete.")
     return {"summary": summary, "insights": insights}
 
 def save_results(video_path: str, analysis: dict):
@@ -229,46 +274,63 @@ def save_results(video_path: str, analysis: dict):
     with open(insights_path, "w", encoding="utf-8") as f:
         f.write(analysis["insights"].strip() + "\n")
 
-    print(f"\n[OK] Resumen guardado en:  {summary_path}")
-    print(f"[OK] Insights guardados en: {insights_path}")
+    print(f"\n[OK] Summary saved to:  {summary_path}")
+    print(f"[OK] Insights saved to: {insights_path}")
 
 def main():
     if len(sys.argv) < 2:
-        print("Uso: py -3.11 transcriber.py <ruta_del_video>")
-        print("Ejemplo: py -3.11 transcriber.py C:\\Videos\\mi_video.mp4")
+        print("Usage: py -3.11 transcriber.py <video_path>")
+        print("Example: py -3.11 transcriber.py C:\\Videos\\my_video.mp4")
         sys.exit(1)
 
     video_path = sys.argv[1]
 
     if not os.path.exists(video_path):
-        print(f"Error: No se encontró el archivo: {video_path}")
+        print(f"[ERROR] File not found: {video_path}")
         sys.exit(1)
+
+    try:
+        _probe_video(video_path)
+    except ValueError as e:
+        print(f"[SKIP] {e}")
+        sys.exit(0)
 
     base = os.path.splitext(video_path)[0]
     audio_path = base + "_temp_audio.wav"
     enhanced_path = base + "_temp_audio_enhanced.wav"
 
-    if os.path.exists(enhanced_path):
-        print(f"[1/4] Audio mejorado encontrado, reutilizando: {enhanced_path}")
-        transcribe_path = enhanced_path
-    else:
-        if os.path.exists(audio_path):
-            print(f"[1/4] Audio temporal encontrado, reutilizando: {audio_path}")
+    try:
+        if os.path.exists(enhanced_path):
+            print(f"[1/4] Enhanced audio found, reusing: {enhanced_path}")
+            transcribe_path = enhanced_path
         else:
-            extract_audio(video_path, audio_path)
-        transcribe_path = enhance_audio(audio_path)
+            if os.path.exists(audio_path):
+                print(f"[1/4] Temp audio found, reusing: {audio_path}")
+            else:
+                extract_audio(video_path, audio_path)
+            transcribe_path = enhance_audio(audio_path)
 
-    diarization = diarize_audio(transcribe_path)
-    transcription_path = transcribe(transcribe_path, base + "_transcription.txt", diarization)
-    analysis = analyze_with_ollama(transcription_path)
-    save_results(video_path, analysis)
+        diarization = diarize_audio(transcribe_path)
+        transcription_path = transcribe(transcribe_path, base + "_transcription.txt", diarization)
+        analysis = analyze_with_ollama(transcription_path)
+        save_results(video_path, analysis)
+
+    except (ValueError, RuntimeError) as e:
+        print(f"\n[ERROR] {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\n[ABORTED] Process interrupted by user.")
+        sys.exit(1)
+    except OSError as e:
+        print(f"\n[ERROR] File system error: {e}")
+        sys.exit(1)
 
     for f in [audio_path, enhanced_path]:
         try:
             os.remove(f)
         except FileNotFoundError:
             pass
-    print("[OK] Archivos temporales eliminados.")
+    print("[OK] Temporary files removed.")
 
 if __name__ == "__main__":
     main()
